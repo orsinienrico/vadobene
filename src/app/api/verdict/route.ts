@@ -1,3 +1,4 @@
+import { betaModeRequested, requireBetaInvite } from "@/lib/beta-access";
 import { requireLiveInteractions } from "@/lib/launch-control";
 import { requireTrustedMutation } from "@/lib/request-security";
 import { NextRequest, NextResponse } from "next/server";
@@ -21,6 +22,8 @@ export async function POST(req: NextRequest) {
   if (unavailable) return unavailable;
   const forbiddenOrigin = requireTrustedMutation(req);
   if (forbiddenOrigin) return forbiddenOrigin;
+  const denied = await requireBetaInvite();
+  if (denied) return denied;
 
   let body: unknown;
   try {
@@ -51,6 +54,9 @@ export async function POST(req: NextRequest) {
   // Sessione anonima se l'utente non è loggato: può chiedere il primo parere.
   const { data: userData } = await supabase.auth.getUser();
   let userId = userData?.user?.id;
+  if (!userId && betaModeRequested()) {
+    return NextResponse.json({ error: "Accedi con l’email invitata.", loginUrl: "/login" }, { status: 401 });
+  }
   if (!userId) {
     const { data: anon, error: anonErr } = await supabase.auth.signInAnonymously();
     if (anonErr || !anon.user) {
@@ -81,6 +87,28 @@ export async function POST(req: NextRequest) {
       .toBuffer();
   } catch {
     return NextResponse.json({ error: "Non riesco a leggere la foto." }, { status: 400 });
+  }
+
+  // Server-side, atomic per-user cap before any paid Anthropic request.
+  // Supabase shares this quota across all Vercel Function instances.
+  if (betaModeRequested()) {
+    const { data: permitted, error: quotaError } = await admin.rpc("consume_beta_ai_daily_quota", {
+      p_user_id: userId,
+      p_daily_limit: 3,
+    });
+    if (quotaError || typeof permitted !== "boolean") {
+      console.error("[verdict] beta AI quota unavailable", { code: quotaError?.code });
+      return NextResponse.json(
+        { error: "Il limite dei pareri non è disponibile. Riprova." },
+        { status: 503 }
+      );
+    }
+    if (!permitted) {
+      return NextResponse.json(
+        { error: "Hai esaurito i 3 pareri AI disponibili oggi nella beta." },
+        { status: 429, headers: { "Cache-Control": "no-store" } }
+      );
+    }
   }
 
   // Primo parere AI.
